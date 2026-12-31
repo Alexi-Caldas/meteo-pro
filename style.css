@@ -28,6 +28,8 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
 .app { position: fixed; inset: 0; }
 #map { position: absolute; inset: 0; background: #0e1524; z-index: 1; }
 .leaflet-container { background: #0e1524; font: inherit; }
+/* Assombrit le fond OpenStreetMap pour obtenir un thème nuit, sans clé API */
+.dark-base { filter: invert(1) hue-rotate(180deg) brightness(.78) contrast(.9) saturate(.75); }
 .leaflet-control-zoom { border: 0 !important; margin: 16px !important; }
 .leaflet-control-zoom a {
   background: rgba(20,28,44,.82) !important; color: #eaf0f8 !important;

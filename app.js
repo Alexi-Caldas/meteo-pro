@@ -86,9 +86,15 @@ function windColor(kmh) {
 function initMap() {
   map = L.map('map', { zoomControl: true, attributionControl: true, minZoom: 3, maxZoom: 11, worldCopyJump: true })
     .setView([48.5, 7], 5);
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '&copy; OpenStreetMap &copy; CARTO', subdomains: 'abcd', maxZoom: 19,
+  // Fond OpenStreetMap (gratuit, sans clé), assombri par un filtre CSS sur sa propre couche
+  map.createPane('basemap');
+  map.getPane('basemap').style.zIndex = 150;
+  map.getPane('basemap').classList.add('dark-base');
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap', maxZoom: 19, pane: 'basemap',
   }).addTo(map);
+  map.createPane('radarPane');
+  map.getPane('radarPane').style.zIndex = 400;
   map.on('click', (e) => openPoint(e.latlng.lat, e.latlng.lng));
   map.attributionControl.addAttribution('Radar <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>');
 }
@@ -122,7 +128,7 @@ function showFrame(i) {
   const f = radarFrames[frameIdx];
   if (activeLayer === 'radar') {
     if (radarLayer) map.removeLayer(radarLayer);
-    radarLayer = L.tileLayer(f.url, { opacity: 0.75, maxNativeZoom: 7, maxZoom: 11, tileSize: 256, zIndex: 400 }).addTo(map);
+    radarLayer = L.tileLayer(f.url, { opacity: 0.8, maxNativeZoom: 7, maxZoom: 11, tileSize: 256, pane: 'radarPane' }).addTo(map);
   }
   $('timeRange').value = String(frameIdx);
   const d = new Date(f.time * 1000);
