@@ -30,7 +30,7 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
 .leaflet-container { background: #0e1524; font: inherit; }
 /* Assombrit le fond OpenStreetMap pour obtenir un thème nuit, sans clé API */
 .dark-base { filter: invert(1) hue-rotate(180deg) brightness(.78) contrast(.9) saturate(.75); }
-.leaflet-control-zoom { border: 0 !important; margin: 16px !important; }
+.leaflet-control-zoom { border: 0 !important; margin: 0 0 20px 16px !important; }
 .leaflet-control-zoom a {
   background: rgba(20,28,44,.82) !important; color: #eaf0f8 !important;
   border: .5px solid rgba(255,255,255,.14) !important; backdrop-filter: blur(12px);

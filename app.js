@@ -84,8 +84,9 @@ function windColor(kmh) {
 
 /* ============================ Carte ============================ */
 function initMap() {
-  map = L.map('map', { zoomControl: true, attributionControl: true, minZoom: 3, maxZoom: 11, worldCopyJump: true })
+  map = L.map('map', { zoomControl: false, attributionControl: true, minZoom: 3, maxZoom: 11, worldCopyJump: true })
     .setView([48.5, 7], 5);
+  L.control.zoom({ position: 'bottomleft' }).addTo(map); // en bas à gauche : ne chevauche plus le logo
   // Fond OpenStreetMap (gratuit, sans clé), assombri par un filtre CSS sur sa propre couche
   map.createPane('basemap');
   map.getPane('basemap').style.zIndex = 150;
@@ -219,26 +220,24 @@ function pickCat(votes, prob) {
 
 async function fetchPoint(lat, lon) {
   const base = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lon.toFixed(3)}&timezone=auto&forecast_days=7&wind_speed_unit=kmh`;
-  const cur = 'temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,cloud_cover,weather_code,is_day,cape';
+  const curVars = 'temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,cloud_cover,weather_code,is_day,cape';
   const hourly = 'temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m';
   const daily = 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max';
   const ids = MODELS.map((m) => m.id).join(',');
-  const j = await (await fetch(`${base}&current=${cur}&hourly=${hourly}&daily=${daily}&models=${ids}`)).json();
-  const live = MODELS.filter((m) => j[`current_weather_code_${m.id}`] !== undefined || (j.current && j.current[`weather_code_${m.id}`] !== undefined));
-  return parsePoint(j, lat, lon);
+  // Conditions actuelles : un appel sans « models » (bloc current propre et fiable).
+  // Consensus horaire/quotidien : un appel avec les 5 modèles. Les deux en parallèle.
+  const [curJson, conJson] = await Promise.all([
+    fetch(`${base}&current=${curVars}`).then((r) => r.json()),
+    fetch(`${base}&hourly=${hourly}&daily=${daily}&models=${ids}`).then((r) => r.json()),
+  ]);
+  return parsePoint(conJson, curJson, lat, lon);
 }
-function parsePoint(j, lat, lon) {
-  const c = j.current || {};
-  const curOf = (v) => wmean(MODELS.map((m) => [c[`${v}_${m.id}`], m.w]));
-  const votesC = {};
-  MODELS.forEach((m) => { const cat = catOf(c[`weather_code_${m.id}`]); if (cat) votesC[cat] = (votesC[cat] || 0) + m.w; });
-  const anyDay = MODELS.map((m) => c[`is_day_${m.id}`]).find((v) => v != null);
-  const temp = curOf('temperature_2m');
+function parsePoint(j, curJson, lat, lon) {
+  const c = (curJson && curJson.current) || {};
   const cur = {
-    temp, feels: curOf('apparent_temperature'), hum: curOf('relative_humidity_2m'), dew: curOf('dew_point_2m'),
-    pres: curOf('surface_pressure'), wind: curOf('wind_speed_10m'), gust: curOf('wind_gusts_10m'),
-    dir: curOf('wind_direction_10m'), vis: curOf('visibility'), cloud: curOf('cloud_cover'), cape: curOf('cape'),
-    day: anyDay !== 0, cat: pickCat(votesC, 50),
+    temp: c.temperature_2m, feels: c.apparent_temperature, hum: c.relative_humidity_2m, dew: c.dew_point_2m,
+    pres: c.surface_pressure, wind: c.wind_speed_10m, gust: c.wind_gusts_10m, dir: c.wind_direction_10m,
+    vis: c.visibility, cloud: c.cloud_cover, cape: c.cape, day: c.is_day !== 0, cat: catOf(c.weather_code) || 'cloudy',
   };
   // horaire : 24 prochaines heures
   const h = j.hourly || {};
@@ -267,7 +266,7 @@ function parsePoint(j, lat, lon) {
     };
   });
   const uv = wmean(MODELS.map((m) => [K(d, 'uv_index_max', m.id)[0], m.w]));
-  const nModels = MODELS.filter((m) => c[`temperature_2m_${m.id}`] != null).length;
+  const nModels = MODELS.filter((m) => (d[`temperature_2m_max_${m.id}`] || []).length).length;
   return { lat, lon, cur, hours, days, uv, nModels };
 }
 
@@ -322,8 +321,8 @@ function renderPanel(d, name) {
 }
 function reflow() {
   const open = !$('panel').hidden;
-  $('credit').style.right = open ? '376px' : '16px';
   $('legend').style.right = open ? '376px' : '16px';
+  $('timeline').style.transform = open ? 'translateX(calc(-50% - 180px))' : 'translateX(-50%)';
 }
 
 /* ============================ Couches & légende ============================ */
@@ -429,7 +428,6 @@ function start() {
   loadRadar();
   loadCities();
   loadAlerts().then(renderAlertBar);
-  $('credit').innerHTML = 'Radar : <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données : <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>';
 
   $('playBtn').onclick = play;
   $('timeRange').oninput = (e) => { if (playing) play(); showFrame(+e.target.value); };
