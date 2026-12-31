@@ -209,7 +209,9 @@ function showFrame(i) { radarPos = i; renderRadar(); }
  * Donc : une seule requête à la fois, cache mémorisé même après rechargement,
  * et pause automatique si le serveur répond 429 (trop de demandes). */
 const OM = (() => {
-  let cooldownUntil = 0, strikes = 0, queue = Promise.resolve();
+  let cooldownUntil = 0, kind = 'minute', strikes = 0, queue = Promise.resolve();
+  // La pause survit au rechargement de la page (sinon chaque rechargement relance des demandes refusées)
+  try { const c = JSON.parse(localStorage.getItem('meteopro-om-pause') || '{}'); if (c.until > Date.now()) { cooldownUntil = c.until; kind = c.kind; } } catch (e) {}
   const STORE = 'meteopro-om-cache-v1';
   let disk = {};
   try { disk = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (e) { disk = {}; }
@@ -230,20 +232,40 @@ const OM = (() => {
     let el = document.getElementById('omNotice');
     if (!el) { el = document.createElement('div'); el.id = 'omNotice'; el.className = 'om-notice'; document.body.appendChild(el); }
     const left = Math.ceil((cooldownUntil - Date.now()) / 1000);
-    if (left <= 0) { el.hidden = true; return; }
+    if (left <= 0) {
+      if (!el.hidden) window.dispatchEvent(new Event('om-ready')); // fin de pause : on recharge les couches
+      el.hidden = true; return;
+    }
     el.hidden = false;
-    el.textContent = `Open-Meteo limite les demandes — nouvel essai dans ${left} s`;
+    const at = new Date(cooldownUntil).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    el.textContent = kind === 'day' ? `Limite du jour Open-Meteo atteinte — températures et vent de retour vers ${at}`
+      : kind === 'hour' ? `Limite horaire Open-Meteo atteinte — retour des données vers ${at}`
+      : `Open-Meteo limite les demandes — nouvel essai dans ${left} s`;
     setTimeout(notice, 1000);
   }
   const blocked = () => Date.now() < cooldownUntil;
+  setTimeout(notice, 0); // pause encore active après rechargement : on l'affiche
   // Toutes les requêtes passent ici, l'une après l'autre
   function json(url) {
     const run = async () => {
       if (blocked()) throw new Error('pause');
       const r = await fetch(url);
       if (r.status === 429) {
-        strikes++;
-        cooldownUntil = Date.now() + Math.min(15 * 60, 60 * Math.pow(2, strikes - 1)) * 1000; // 1, 2, 4, 8… min
+        // Open-Meteo dit quelle limite est dépassée : minute, heure ou jour
+        let reason = '';
+        try { reason = ((await r.json()).reason || '').toLowerCase(); } catch (e) {}
+        const now = new Date();
+        if (reason.includes('daily')) {
+          kind = 'day'; // remise à zéro à minuit UTC
+          cooldownUntil = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 2);
+        } else if (reason.includes('hour')) {
+          kind = 'hour';
+          cooldownUntil = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1, 2);
+        } else {
+          kind = 'minute'; strikes++;
+          cooldownUntil = Date.now() + Math.min(10 * 60, 65 * Math.pow(2, strikes - 1)) * 1000;
+        }
+        try { localStorage.setItem('meteopro-om-pause', JSON.stringify({ until: cooldownUntil, kind })); } catch (e) {}
         notice();
         throw new Error('429');
       }
@@ -826,6 +848,11 @@ function start() {
   setInterval(() => { if (!playing) updateRadarLabel(); }, 30 * 1000); // « il y a X min » toujours juste
   document.addEventListener('visibilitychange', () => { if (!document.hidden) loadRadar(); });
   setInterval(loadCities, 15 * 60 * 1000);
+  window.addEventListener('om-ready', () => {
+    loadCities();
+    if (activeLayer === 'temp') { TempField.stop(); TempField.start(); }
+    if (activeLayer === 'wind') { WindField.stop(); WindField.start(); }
+  });
   setInterval(() => loadAlerts().then(() => { renderAlerts(); renderAlertBar(); }), 10 * 60 * 1000);
 }
 window.addEventListener('resize', () => { if (!started) start(); else $('tsSize').textContent = `Ton écran : ${window.innerWidth} px de large.`; });
