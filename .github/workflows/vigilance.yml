@@ -1,0 +1,37 @@
+name: Vigilances Météo-France
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vigilance
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Récupérer la carte de vigilance
+        env:
+          MF_API_KEY: ${{ secrets.MF_API_KEY }}
+        run: python scripts/fetch_vigilance.py
+      - name: Publier si changement
+        run: |
+          if git diff --quiet -- alerts.json; then
+            echo "Rien à publier."
+          else
+            git config user.name "meteo-pro-bot"
+            git config user.email "actions@users.noreply.github.com"
+            git add alerts.json
+            git commit -m "Vigilances mises à jour"
+            git push
+          fi
