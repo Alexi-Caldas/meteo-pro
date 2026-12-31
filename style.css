@@ -49,6 +49,8 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
 .city-dot:hover { transform: translate(-50%, -50%) scale(1.08); border-color: rgba(120,200,255,.6); }
 .city-dot b { font-weight: 700; }
 .city-dot .cd-ic { width: 16px; height: 16px; }
+.city-dot.wind-tag { background: rgba(10,14,22,.5); font-size: 12px; padding: 2px 7px; }
+.wind-canvas { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 350; }
 
 /* ---------- Topbar ---------- */
 .topbar {

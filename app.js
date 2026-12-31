@@ -6,18 +6,12 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-/* Villes repères d'Europe (un seul appel groupé à Open-Meteo) */
-const CITIES = [
-  ['Paris', 48.857, 2.352], ['Londres', 51.507, -0.128], ['Madrid', 40.417, -3.703],
-  ['Barcelone', 41.385, 2.173], ['Lisbonne', 38.722, -9.139], ['Rome', 41.903, 12.496],
-  ['Milan', 45.464, 9.190], ['Berlin', 52.520, 13.405], ['Munich', 48.137, 11.576],
-  ['Amsterdam', 52.368, 4.904], ['Bruxelles', 50.851, 4.352], ['Zurich', 47.377, 8.542],
-  ['Vienne', 48.209, 16.373], ['Prague', 50.088, 14.420], ['Varsovie', 52.230, 21.012],
-  ['Copenhague', 55.676, 12.568], ['Oslo', 59.914, 10.752], ['Stockholm', 59.329, 18.069],
-  ['Dublin', 53.350, -6.260], ['Marseille', 43.296, 5.370], ['Lyon', 45.764, 4.836],
-  ['Bordeaux', 44.838, -0.579], ['Nantes', 47.218, -1.554], ['Nice', 43.710, 7.262],
-  ['Athènes', 37.983, 23.728], ['Budapest', 47.498, 19.040], ['Belgrade', 44.787, 20.449],
-];
+/* Villes : base dense (cities.js). Seuil de population selon le zoom → plus on zoome, plus il y en a. */
+const CITY_DB = (window.CITY_DB || []).map((c) => ({ name: c[0], lat: c[1], lon: c[2], pop: c[3] }));
+function popThreshold(z) {
+  if (z <= 4) return 1500; if (z === 5) return 600; if (z === 6) return 280;
+  if (z === 7) return 130; if (z === 8) return 60; if (z === 9) return 25; return 0;
+}
 
 const MODELS = [
   { id: 'meteofrance_seamless', name: 'Météo-France', w: 1.5 },
@@ -97,6 +91,7 @@ function initMap() {
   map.createPane('radarPane');
   map.getPane('radarPane').style.zIndex = 400;
   map.on('click', (e) => openPoint(e.latlng.lat, e.latlng.lng));
+  map.on('moveend zoomend', () => loadCities()); // densité des repères selon la vue
   map.attributionControl.addAttribution('Radar <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>');
 }
 
@@ -162,49 +157,162 @@ function play() {
   } else clearInterval(playTimer);
 }
 
-/* ============================ Villes (données groupées) ============================ */
-async function loadCities() {
-  const lats = CITIES.map((c) => c[1]).join(',');
-  const lons = CITIES.map((c) => c[2]).join(',');
+/* ============================ Villes : densité selon le zoom et la vue ============================ */
+let cityReqId = 0, cityDebounce = null;
+function visibleCities() {
+  if (!map) return [];
+  const b = map.getBounds().pad(0.1), z = map.getZoom(), min = popThreshold(z);
+  const list = CITY_DB.filter((c) => c.pop >= min && b.contains([c.lat, c.lon]))
+    .sort((a, b2) => b2.pop - a.pop);
+  return list.slice(0, 70); // plafond : une seule requête groupée, lisible
+}
+function loadCities() {
+  clearTimeout(cityDebounce);
+  cityDebounce = setTimeout(doLoadCities, 250);
+}
+async function doLoadCities() {
+  if (!map || activeLayer === 'alerts') { clearCityMarkers(); return; }
+  const pick = visibleCities();
+  if (!pick.length) { clearCityMarkers(); return; }
+  const id = ++cityReqId;
+  const lats = pick.map((c) => c.lat.toFixed(3)).join(',');
+  const lons = pick.map((c) => c.lon.toFixed(3)).join(',');
   try {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&timezone=auto&wind_speed_unit=kmh`;
     const res = await (await fetch(url)).json();
+    if (id !== cityReqId) return; // une vue plus récente a été demandée
     const arr = Array.isArray(res) ? res : [res];
-    cityData = CITIES.map((c, i) => {
+    cityData = pick.map((c, i) => {
       const cur = (arr[i] || {}).current || {};
-      return {
-        name: c[0], lat: c[1], lon: c[2], temp: cur.temperature_2m,
-        cat: catOf(cur.weather_code), day: cur.is_day !== 0,
-        wind: cur.wind_speed_10m, gust: cur.wind_gusts_10m, dir: cur.wind_direction_10m,
-      };
+      return { name: c.name, lat: c.lat, lon: c.lon, temp: cur.temperature_2m, cat: catOf(cur.weather_code),
+        day: cur.is_day !== 0, wind: cur.wind_speed_10m, gust: cur.wind_gusts_10m, dir: cur.wind_direction_10m };
     });
     renderCities();
   } catch (e) { /* silencieux */ }
 }
+function clearCityMarkers() { cityMarkers.forEach((m) => map.removeLayer(m)); cityMarkers = []; }
 function renderCities() {
-  cityMarkers.forEach((m) => map.removeLayer(m));
-  cityMarkers = [];
+  clearCityMarkers();
   if (activeLayer === 'alerts') return;
   cityData.forEach((c) => {
     if (c.temp == null) return;
-    let html, bg = 'rgba(16,22,36,.72)';
+    let html;
     if (activeLayer === 'temp') {
-      bg = rgb(lerpColor(TEMP_STOPS, c.temp)); const dark = c.temp >= 10 && c.temp <= 30;
-      html = `<span style="color:${dark ? '#1a1205' : '#fff'}"><b>${Math.round(c.temp)}°</b></span>`;
+      const bg = rgb(lerpColor(TEMP_STOPS, c.temp)), dark = c.temp >= 9 && c.temp <= 30;
       html = `<div class="city-dot" style="background:${bg};color:${dark ? '#1a1205' : '#fff'}"><b>${Math.round(c.temp)}°</b></div>`;
     } else if (activeLayer === 'wind') {
-      bg = rgb(windColor(c.gust || c.wind || 0));
-      html = `<div class="city-dot" style="background:${bg};color:#161018"><span class="cd-ic">${windArrow(c.dir || 0, '#161018')}</span><b>${Math.round(c.gust || c.wind || 0)}</b></div>`;
+      // Sur la couche vent, de petites étiquettes sobres par-dessus l'animation
+      html = `<div class="city-dot wind-tag"><b>${Math.round(c.gust || c.wind || 0)}</b></div>`;
     } else {
       html = `<div class="city-dot"><span class="cd-ic">${icon(c.cat, c.day)}</span><b>${Math.round(c.temp)}°</b></div>`;
     }
-    const m = L.marker([c.lat, c.lon], {
-      icon: L.divIcon({ className: '', html, iconSize: [0, 0] }),
-    }).addTo(map);
+    const m = L.marker([c.lat, c.lon], { icon: L.divIcon({ className: '', html, iconSize: [0, 0] }), interactive: true }).addTo(map);
     m.on('click', (e) => { L.DomEvent.stopPropagation(e); openPoint(c.lat, c.lon, c.name); });
     cityMarkers.push(m);
   });
 }
+
+/* ============================ Vent animé façon Windy (canvas de particules) ============================ */
+const WindField = (() => {
+  let canvas, ctx, grid = null, parts = [], anim = null, running = false, reqId = 0, rebuildTimer = null;
+  function ensureCanvas() {
+    if (canvas) return;
+    canvas = document.createElement('canvas');
+    canvas.className = 'wind-canvas';
+    map.getPanes().overlayPane.appendChild(canvas);
+    ctx = canvas.getContext('2d');
+  }
+  function resize() {
+    const s = map.getSize();
+    canvas.width = s.x; canvas.height = s.y;
+    canvas.style.width = s.x + 'px'; canvas.style.height = s.y + 'px';
+    L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+  }
+  async function buildGrid() {
+    const id = ++reqId;
+    const b = map.getBounds(), z = map.getZoom();
+    const nx = 14, ny = 10;
+    const n = b.getNorth(), s = b.getSouth(), w = b.getWest(), e = b.getEast();
+    const lats = [], lons = [];
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      lats.push((n - (n - s) * (j / (ny - 1))).toFixed(3));
+      lons.push((w + (e - w) * (i / (nx - 1))).toFixed(3));
+    }
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats.join(',')}&longitude=${lons.join(',')}&current=wind_speed_10m,wind_direction_10m&timezone=auto&wind_speed_unit=ms`;
+      const res = await (await fetch(url)).json();
+      if (id !== reqId) return;
+      const arr = Array.isArray(res) ? res : [res];
+      const u = [], v = [], spd = [];
+      arr.forEach((r) => {
+        const c = r.current || {}; const sp = c.wind_speed_10m || 0; const dir = (c.wind_direction_10m || 0) * Math.PI / 180;
+        u.push(-sp * Math.sin(dir)); v.push(-sp * Math.cos(dir)); spd.push(sp); // vecteur « vers où va le vent »
+      });
+      grid = { nx, ny, n, s, w, e, u, v, spd };
+      seedParticles();
+    } catch (err) { /* silencieux */ }
+  }
+  function sample(lat, lon) {
+    if (!grid) return null;
+    const { nx, ny, n, s, w, e } = grid;
+    if (lat > n || lat < s || lon < w || lon > e) return null;
+    const fx = (lon - w) / (e - w) * (nx - 1), fy = (n - lat) / (n - s) * (ny - 1);
+    const x0 = Math.max(0, Math.min(nx - 2, Math.floor(fx))), y0 = Math.max(0, Math.min(ny - 2, Math.floor(fy)));
+    const tx = fx - x0, ty = fy - y0;
+    const idx = (xx, yy) => yy * nx + xx;
+    const bl = (a) => a[idx(x0, y0)] * (1 - tx) * (1 - ty) + a[idx(x0 + 1, y0)] * tx * (1 - ty) + a[idx(x0, y0 + 1)] * (1 - tx) * ty + a[idx(x0 + 1, y0 + 1)] * tx * ty;
+    return { u: bl(grid.u), v: bl(grid.v), spd: bl(grid.spd) };
+  }
+  function seedParticles() {
+    const area = canvas.width * canvas.height;
+    const count = Math.max(300, Math.min(1100, Math.round(area / 1600)));
+    parts = [];
+    for (let i = 0; i < count; i++) parts.push(newPart());
+  }
+  function newPart() { return { x: Math.random() * canvas.width, y: Math.random() * canvas.height, age: Math.random() * 100 | 0 }; }
+  function speedColor(sp) {
+    const kmh = sp * 3.6;
+    if (kmh < 20) return 'rgba(150,220,180,'; if (kmh < 40) return 'rgba(240,220,120,';
+    if (kmh < 60) return 'rgba(245,160,90,'; if (kmh < 80) return 'rgba(240,90,90,'; return 'rgba(200,110,210,';
+  }
+  function frame() {
+    if (!running) return;
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.fillStyle = 'rgba(0,0,0,0.92)'; // estompe les traces précédentes
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.lineWidth = 1.4;
+    for (const p of parts) {
+      const ll = map.containerPointToLatLng([p.x, p.y]);
+      const wnd = sample(ll.lat, ll.lng);
+      if (!wnd || p.age > 90) { Object.assign(p, newPart()); continue; }
+      const k = 0.35 + map.getZoom() * 0.06; // vitesse à l'écran
+      const nxp = p.x + wnd.u * k, nyp = p.y - wnd.v * k;
+      ctx.strokeStyle = speedColor(wnd.spd) + '0.85)';
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(nxp, nyp); ctx.stroke();
+      p.x = nxp; p.y = nyp; p.age++;
+      if (p.x < 0 || p.x > canvas.width || p.y < 0 || p.y > canvas.height) Object.assign(p, newPart());
+    }
+    anim = requestAnimationFrame(frame);
+  }
+  return {
+    start() {
+      ensureCanvas(); resize(); running = true;
+      canvas.style.display = 'block';
+      buildGrid();
+      if (!anim) anim = requestAnimationFrame(frame);
+      map.on('move zoom', onMove); map.on('moveend zoomend', onMoveEnd); map.on('resize', onResize);
+    },
+    stop() {
+      running = false; if (anim) { cancelAnimationFrame(anim); anim = null; }
+      if (canvas) canvas.style.display = 'none';
+      map.off('move zoom', onMove); map.off('moveend zoomend', onMoveEnd); map.off('resize', onResize);
+    },
+  };
+  function onMove() { if (canvas) { resize(); if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height); } }
+  function onResize() { if (canvas) { resize(); seedParticles(); } }
+  function onMoveEnd() { clearTimeout(rebuildTimer); rebuildTimer = setTimeout(buildGrid, 350); }
+})();
 
 /* ============================ Consensus multi-modèles (point) ============================ */
 function wmean(pairs) { let s = 0, w = 0; pairs.forEach(([v, k]) => { if (v != null && !isNaN(v)) { s += v * k; w += k; } }); return w ? s / w : null; }
@@ -332,10 +440,10 @@ function setLayer(name) {
   if (radarLayer) { map.removeLayer(radarLayer); radarLayer = null; }
   $('timeline').style.display = name === 'radar' ? 'flex' : 'none';
   $('alertBar').hidden = name !== 'alerts' || !alerts.length;
+  if (name === 'wind') WindField.start(); else WindField.stop();
   if (name === 'radar') showFrame(frameIdx);
-  renderCities();
+  if (name === 'alerts') { clearCityMarkers(); renderAlerts(); } else loadCities();
   renderLegend();
-  if (name === 'alerts') renderAlerts();
 }
 function renderLegend() {
   const L = $('legend');
