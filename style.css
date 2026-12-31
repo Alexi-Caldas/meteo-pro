@@ -200,3 +200,8 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
 .vt-row { display: flex; align-items: center; gap: 6px; font-size: 12px; opacity: .9; }
 .vt-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
 .legend-note { font-size: 11px; opacity: .6; margin-top: 7px; }
+
+/* Pause Open-Meteo (trop de demandes) */
+.om-notice { position: fixed; top: 70px; left: 50%; transform: translateX(-50%); z-index: 60;
+  background: rgba(40,28,10,.92); color: #ffd79a; border: .5px solid rgba(255,190,90,.35);
+  padding: 8px 14px; border-radius: 10px; font-size: 12.5px; backdrop-filter: blur(12px); }

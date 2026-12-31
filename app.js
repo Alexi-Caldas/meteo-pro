@@ -204,37 +204,98 @@ function hideRadar() { radarLayers.forEach((l) => { if (map.hasLayer(l)) map.rem
 function showFrame(i) { radarPos = i; renderRadar(); }
 
 /* ============================ Villes : densité selon le zoom et la vue ============================ */
+/* ============================ Accès Open-Meteo économe ============================
+ * Open-Meteo gratuit : ~600 appels/min, 5 000/h, 10 000/jour, et CHAQUE lieu d'une requête compte.
+ * Donc : une seule requête à la fois, cache mémorisé même après rechargement,
+ * et pause automatique si le serveur répond 429 (trop de demandes). */
+const OM = (() => {
+  let cooldownUntil = 0, strikes = 0, queue = Promise.resolve();
+  const STORE = 'meteopro-om-cache-v1';
+  let disk = {};
+  try { disk = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (e) { disk = {}; }
+  let saveT = null;
+  function save() {
+    clearTimeout(saveT);
+    saveT = setTimeout(() => {
+      const now = Date.now();
+      Object.keys(disk).forEach((k) => { if (now - disk[k].t > 60 * 60 * 1000) delete disk[k]; });
+      const keys = Object.keys(disk);
+      if (keys.length > 4000) keys.sort((a, b) => disk[a].t - disk[b].t).slice(0, keys.length - 4000).forEach((k) => delete disk[k]);
+      try { localStorage.setItem(STORE, JSON.stringify(disk)); } catch (e) { /* stockage plein ou bloqué */ }
+    }, 800);
+  }
+  const get = (k, ttl) => { const e = disk[k]; return e && Date.now() - e.t < ttl ? e.v : null; };
+  const put = (k, v) => { disk[k] = { t: Date.now(), v }; save(); };
+  function notice() {
+    let el = document.getElementById('omNotice');
+    if (!el) { el = document.createElement('div'); el.id = 'omNotice'; el.className = 'om-notice'; document.body.appendChild(el); }
+    const left = Math.ceil((cooldownUntil - Date.now()) / 1000);
+    if (left <= 0) { el.hidden = true; return; }
+    el.hidden = false;
+    el.textContent = `Open-Meteo limite les demandes — nouvel essai dans ${left} s`;
+    setTimeout(notice, 1000);
+  }
+  const blocked = () => Date.now() < cooldownUntil;
+  // Toutes les requêtes passent ici, l'une après l'autre
+  function json(url) {
+    const run = async () => {
+      if (blocked()) throw new Error('pause');
+      const r = await fetch(url);
+      if (r.status === 429) {
+        strikes++;
+        cooldownUntil = Date.now() + Math.min(15 * 60, 60 * Math.pow(2, strikes - 1)) * 1000; // 1, 2, 4, 8… min
+        notice();
+        throw new Error('429');
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      strikes = 0;
+      return r.json();
+    };
+    const p = queue.then(run, run);
+    queue = p.catch(() => {});
+    return p;
+  }
+  return { json, get, put, blocked };
+})();
+
 let cityReqId = 0, cityDebounce = null;
 function visibleCities() {
   if (!map) return [];
   const b = map.getBounds().pad(0.1), z = map.getZoom(), min = popThreshold(z);
   const list = CITY_DB.filter((c) => c.pop >= min && b.contains([c.lat, c.lon]))
     .sort((a, b2) => b2.pop - a.pop);
-  return list.slice(0, 70); // plafond : une seule requête groupée, lisible
+  return list.slice(0, 45); // plafond : une seule requête groupée, lisible
 }
 function loadCities() {
   clearTimeout(cityDebounce);
-  cityDebounce = setTimeout(doLoadCities, 250);
+  cityDebounce = setTimeout(doLoadCities, 600);
 }
 async function doLoadCities() {
   if (!map || activeLayer === 'alerts') { clearCityMarkers(); return; }
   const pick = visibleCities();
   if (!pick.length) { clearCityMarkers(); return; }
-  const id = ++cityReqId;
-  const lats = pick.map((c) => c.lat.toFixed(3)).join(',');
-  const lons = pick.map((c) => c.lon.toFixed(3)).join(',');
-  try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&timezone=auto&wind_speed_unit=kmh`;
-    const res = await (await fetch(url)).json();
-    if (id !== cityReqId) return; // une vue plus récente a été demandée
-    const arr = Array.isArray(res) ? res : [res];
-    cityData = pick.map((c, i) => {
-      const cur = (arr[i] || {}).current || {};
+  const id = ++cityReqId, TTL = 20 * 60 * 1000;
+  const keyOf = (c) => `c:${c.lat.toFixed(2)},${c.lon.toFixed(2)}`;
+  const build = () => {
+    cityData = pick.map((c) => {
+      const cur = OM.get(keyOf(c), TTL) || {};
       return { name: c.name, lat: c.lat, lon: c.lon, temp: cur.temperature_2m, cat: catOf(cur.weather_code),
         day: cur.is_day !== 0, wind: cur.wind_speed_10m, gust: cur.wind_gusts_10m, dir: cur.wind_direction_10m };
     });
     renderCities();
-  } catch (e) { /* silencieux */ }
+  };
+  const missing = pick.filter((c) => !OM.get(keyOf(c), TTL));
+  if (!missing.length || OM.blocked()) { build(); return; }
+  build(); // affiche tout de suite ce qui est déjà en cache
+  try {
+    const lats = missing.map((c) => c.lat.toFixed(3)).join(',');
+    const lons = missing.map((c) => c.lon.toFixed(3)).join(',');
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&timezone=auto&wind_speed_unit=kmh`;
+    const res = await OM.json(url);
+    const arr = Array.isArray(res) ? res : [res];
+    missing.forEach((c, i) => { const cur = (arr[i] || {}).current; if (cur) OM.put(keyOf(c), cur); });
+    if (id === cityReqId) build();
+  } catch (e) { /* pause ou réseau : on garde ce qu'on a */ }
 }
 function clearCityMarkers() { cityMarkers.forEach((m) => map.removeLayer(m)); cityMarkers = []; }
 function renderCities() {
@@ -263,54 +324,65 @@ function renderCities() {
 // à l'écran quel que soit le zoom. Chaque point est mis en cache 15 min : en se déplaçant, seuls les
 // nouveaux points sont demandés à Open-Meteo (économe en requêtes).
 const GridData = (() => {
-  const cache = new Map(); // "lat,lon" -> {t, temp, u, v, spd}
-  const TTL = 15 * 60 * 1000;
+  const TTL = 30 * 60 * 1000; // les modèles ne changent pas plus vite que ça
   const clampLat = (v) => Math.max(-84, Math.min(84, v));
   const wrapLon = (v) => ((((v + 180) % 360) + 360) % 360) - 180;
-  function spacingFor(z) { return 360 / Math.pow(2, z) / 2.6; }
-  function lattice(bounds, z) {
-    const sp = spacingFor(z);
+  const pending = new Map(); // points déjà demandés : la couche vent et la couche température partagent
+  // Pas de grille en degrés, calé sur des valeurs « rondes » (0,125° × 2^k) pour être réutilisé entre les zooms.
+  // Environ 7 colonnes visibles : ~100 points par écran au lieu de ~500.
+  function spacingFor(bounds) {
+    const span = Math.min(360, bounds.getEast() - bounds.getWest());
+    const target = span / 7;
+    let sp = 0.125;
+    while (sp * 2 <= target) sp *= 2;
+    return Math.min(sp, 16);
+  }
+  function lattice(bounds) {
+    const sp = spacingFor(bounds);
     const n = clampLat(bounds.getNorth()), s = clampLat(bounds.getSouth());
     let w = bounds.getWest(), e = bounds.getEast();
     if (e - w > 360) { w = -180; e = 180; }
     const lat0 = Math.ceil(n / sp) * sp + sp, lat1 = Math.floor(s / sp) * sp - sp; // une rangée de marge
     const lon0 = Math.floor(w / sp) * sp - sp, lon1 = Math.ceil(e / sp) * sp + sp;
-    const ny = Math.min(40, Math.round((lat0 - lat1) / sp) + 1), nx = Math.min(50, Math.round((lon1 - lon0) / sp) + 1);
+    const ny = Math.min(13, Math.round((lat0 - lat1) / sp) + 1), nx = Math.min(18, Math.round((lon1 - lon0) / sp) + 1);
     return { sp, lat0, lon0, nx, ny };
   }
-  const keyOf = (lat, lon) => `${lat.toFixed(3)},${wrapLon(lon).toFixed(3)}`;
+  const keyOf = (lat, lon) => `g:${clampLat(lat).toFixed(3)},${wrapLon(lon).toFixed(3)}`;
   async function fetchMissing(pts) {
-    const chunks = [];
-    for (let i = 0; i < pts.length; i += 100) chunks.push(pts.slice(i, i + 100));
-    await Promise.all(chunks.map(async (ch) => {
+    for (let i = 0; i < pts.length; i += 60) {
+      const ch = pts.slice(i, i + 60);
       const lats = ch.map((p) => clampLat(p.lat).toFixed(3)).join(',');
       const lons = ch.map((p) => wrapLon(p.lon).toFixed(3)).join(',');
-      try {
-        const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=ms`;
-        const res = await (await fetch(url)).json();
-        const arr = Array.isArray(res) ? res : [res];
-        const now = Date.now();
-        ch.forEach((p, i) => {
-          const c = (arr[i] || {}).current || {};
-          if (c.temperature_2m == null && c.wind_speed_10m == null) return;
-          const sp = c.wind_speed_10m || 0, dir = (c.wind_direction_10m || 0) * Math.PI / 180;
-          cache.set(p.key, { t: now, temp: c.temperature_2m, u: -sp * Math.sin(dir), v: -sp * Math.cos(dir), spd: sp });
-        });
-      } catch (e) { /* un morceau en échec : les autres s'affichent quand même */ }
-    }));
+      const job = OM.json(`https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=ms`)
+        .then((res) => {
+          const arr = Array.isArray(res) ? res : [res];
+          ch.forEach((p, k) => {
+            const c = (arr[k] || {}).current || {};
+            if (c.temperature_2m == null && c.wind_speed_10m == null) return;
+            const sp = c.wind_speed_10m || 0, dir = (c.wind_direction_10m || 0) * Math.PI / 180;
+            OM.put(p.key, { temp: c.temperature_2m, u: +(-sp * Math.sin(dir)).toFixed(2), v: +(-sp * Math.cos(dir)).toFixed(2), spd: sp });
+          });
+        })
+        .catch(() => {})
+        .finally(() => ch.forEach((p) => pending.delete(p.key)));
+      ch.forEach((p) => pending.set(p.key, job));
+      await job;
+    }
   }
   // Renvoie une grille régulière remplie (valeurs manquantes complétées par les voisins)
-  async function get(bounds, z) {
-    const L_ = lattice(bounds, z), now = Date.now(), missing = [];
+  async function get(bounds) {
+    const L_ = lattice(bounds), missing = [], waits = new Set();
     for (let j = 0; j < L_.ny; j++) for (let i = 0; i < L_.nx; i++) {
       const lat = L_.lat0 - j * L_.sp, lon = L_.lon0 + i * L_.sp, key = keyOf(lat, lon);
-      const c = cache.get(key);
-      if (!c || now - c.t > TTL) missing.push({ lat, lon, key });
+      if (OM.get(key, TTL)) continue;
+      if (pending.has(key)) waits.add(pending.get(key));
+      else if (!OM.blocked()) missing.push({ lat, lon, key });
     }
-    if (missing.length) await fetchMissing(missing);
+    if (missing.length) waits.add(fetchMissing(missing));
+    if (waits.size) await Promise.all(waits);
     const temp = [], u = [], v = [], spd = [];
     for (let j = 0; j < L_.ny; j++) for (let i = 0; i < L_.nx; i++) {
-      const c = cache.get(keyOf(L_.lat0 - j * L_.sp, L_.lon0 + i * L_.sp));
+      const c = OM.get(keyOf(L_.lat0 - j * L_.sp, L_.lon0 + i * L_.sp), TTL);
       temp.push(c ? c.temp : null); u.push(c ? c.u : 0); v.push(c ? c.v : 0); spd.push(c ? c.spd : 0);
     }
     fillGaps(temp, L_.nx, L_.ny);
@@ -365,6 +437,9 @@ const TempField = (() => {
     const id = ++req;
     const g = await GridData.get(map.getBounds(), map.getZoom());
     if (id !== req || !running) return;
+    if (g.temp.every((v) => v == null)) { // pas encore de données (pause Open-Meteo) : on réessaie plus tard
+      canvas.style.opacity = '0'; clearTimeout(timer); timer = setTimeout(draw, 30000); return;
+    }
     fitCanvas(canvas);
     const W = canvas.width, H = canvas.height, STEP = 5; // calcul tous les 5 px puis lissage
     const w = Math.ceil(W / STEP), h = Math.ceil(H / STEP);
@@ -386,7 +461,7 @@ const TempField = (() => {
     canvas.style.opacity = '0.6'; // la carte reste lisible dessous
   }
   const onZoomStart = () => { if (canvas) canvas.style.opacity = '0'; };
-  const onMoveEnd = () => { clearTimeout(timer); timer = setTimeout(draw, 150); };
+  const onMoveEnd = () => { clearTimeout(timer); timer = setTimeout(draw, 400); };
   return {
     start() {
       if (!canvas) canvas = makeMapCanvas('temp-canvas', 300);
@@ -452,7 +527,7 @@ const WindField = (() => {
   // Pendant un déplacement : on recale le canvas et on efface les traînées (elles ne suivraient pas la carte)
   const onMove = () => { if (canvas && !zooming) { fitCanvas(canvas); ctx.clearRect(0, 0, canvas.width, canvas.height); } };
   const onZoomStart = () => { zooming = true; if (canvas) canvas.style.opacity = '0'; };
-  const onMoveEnd = () => { clearTimeout(timer); timer = setTimeout(rebuild, 120); };
+  const onMoveEnd = () => { clearTimeout(timer); timer = setTimeout(rebuild, 400); };
   return {
     start() {
       if (!canvas) { canvas = makeMapCanvas('wind-canvas', 350); ctx = canvas.getContext('2d'); }
@@ -726,9 +801,11 @@ function tickClock() {
   $('headClock').textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   setTimeout(tickClock, 1000 - (Date.now() % 1000));
 }
+let started = false;
 function start() {
   $('tsSize').textContent = `Ton écran : ${window.innerWidth} px de large.`;
-  if (window.innerWidth < 768) return; // la barrière CSS prend le relais
+  if (started || window.innerWidth < 768) return; // la barrière CSS prend le relais
+  started = true;
   initMap();
   tickClock();
   renderLegend();
@@ -751,4 +828,5 @@ function start() {
   setInterval(loadCities, 15 * 60 * 1000);
   setInterval(() => loadAlerts().then(() => { renderAlerts(); renderAlertBar(); }), 10 * 60 * 1000);
 }
+window.addEventListener('resize', () => { if (!started) start(); else $('tsSize').textContent = `Ton écran : ${window.innerWidth} px de large.`; });
 start();
