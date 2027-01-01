@@ -100,45 +100,146 @@ function initMap() {
   map.attributionControl.addAttribution('Radar <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>');
 }
 
-/* ============================ Radar (RainViewer) : fluide + rafraîchi ============================ */
-// Animation : position continue (pos, en « images »), fondu entre deux images de radar consécutives.
-// Les images sources sont espacées de 10 min ; le fondu fait glisser la pluie minute par minute.
+/* ============================ Radar (RainViewer) : fluide, rafraîchi, économe ============================ */
+// RainViewer gratuit : 100 images par minute et par connexion. Donc :
+//  - grandes tuiles (512 px) : 4 à 16 fois moins d'images pour la même carte ;
+//  - chaque image déjà reçue est gardée en mémoire et jamais redemandée ;
+//  - un compteur partagé entre les onglets empêche de dépasser la limite.
 const RADAR_OPACITY = 0.8, RADAR_STEP_MS = 1100, RADAR_END_PAUSE_MS = 1400;
-const radarLayers = new Map(); // index d'image -> couche Leaflet (seules les images proches restent sur la carte)
-let radarPos = 0, lastRadarKey = '', playRaf = null, lastTs = 0, endPause = 0;
+const radarLayers = new Map(); // « heure:qualité » -> couche Leaflet
+let radarPos = 0, lastRadarKey = '', playRaf = null, lastTs = 0, endPause = 0, radarStalled = false;
 const pad2 = (n) => String(n).padStart(2, '0');
 const hhmm = (ms) => { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
 
+const RadarTiles = (() => {
+  const MAX_PER_MIN = 90, PARALLEL = 6, KEEP = 400, STORE = 'meteopro-radar-hits';
+  const images = new Map(); // url -> Image reçue
+  const queue = new Map();  // url -> { time, cbs, tries, busy }
+  let active = 0, pauseUntil = 0, fails = 0, timer = null, memHits = [];
+  function hits() {
+    let h = memHits;
+    try { h = JSON.parse(localStorage.getItem(STORE) || '[]'); } catch (e) { /* stockage bloqué */ }
+    const t = Date.now();
+    return h.filter((x) => t - x < 60500 && x <= t);
+  }
+  function addHit() {
+    memHits = hits(); memHits.push(Date.now());
+    try { localStorage.setItem(STORE, JSON.stringify(memHits)); } catch (e) { /* stockage bloqué */ }
+  }
+  // Millisecondes à attendre avant la prochaine demande autorisée (0 = tout de suite)
+  function waitMs() {
+    const t = Date.now(), h = hits();
+    const quota = h.length >= MAX_PER_MIN ? h[h.length - MAX_PER_MIN] + 60500 - t : 0;
+    return Math.max(0, quota, pauseUntil - t);
+  }
+  // L'image affichée passe d'abord, puis les suivantes dans l'ordre de lecture
+  function rank(q) {
+    const n = radarFrames.length, i = radarFrames.findIndex((f) => f.time === q.time);
+    return i < 0 ? 999 : (i - Math.floor(radarPos) + n) % n;
+  }
+  function pump() {
+    clearTimeout(timer);
+    while (active < PARALLEL) {
+      const next = [...queue.entries()].filter(([, q]) => !q.busy).sort((a, b) => rank(a[1]) - rank(b[1]))[0];
+      if (!next) return;
+      const w = waitMs();
+      if (w > 0) { timer = setTimeout(pump, Math.min(w + 50, 5000)); return; }
+      send(next[0], next[1]);
+    }
+  }
+  function send(url, q) {
+    q.busy = true; active++; addHit();
+    const img = new Image();
+    img.onload = () => {
+      active--; fails = 0; images.set(url, img);
+      if (images.size > KEEP) images.delete(images.keys().next().value);
+      queue.delete(url); q.cbs.forEach((cb) => cb(img)); pump();
+    };
+    img.onerror = () => {
+      active--; q.busy = false; q.tries++;
+      if (Date.now() >= pauseUntil) { fails++; pauseUntil = Date.now() + Math.min(60, 15 * fails) * 1000; } // refus : on attend
+      if (!q.cbs.size) queue.delete(url);
+      else if (q.tries >= 5) { queue.delete(url); q.cbs.forEach((cb) => cb(null)); }
+      pump();
+    };
+    img.src = url;
+  }
+  return {
+    get(url, time, cb) {
+      const img = images.get(url);
+      if (img) { images.delete(url); images.set(url, img); cb(img); return; }
+      let q = queue.get(url);
+      if (!q) { q = { time, cbs: new Set(), tries: 0, busy: false }; queue.set(url, q); }
+      q.cbs.add(cb);
+      clearTimeout(timer); timer = setTimeout(pump, 0);
+    },
+    cancel(url, cb) {
+      const q = queue.get(url); if (!q) return;
+      q.cbs.delete(cb); if (!q.cbs.size && !q.busy) queue.delete(url);
+    },
+    waitMs,
+  };
+})();
+
+const RadarLayer = L.GridLayer.extend({
+  createTile(coords, done) {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    c._url = `${this.options.base}/512/${coords.z + this.options.zoomOffset}/${coords.x}/${coords.y}/2/1_1.png`;
+    c._cb = (img) => { if (img) c.getContext('2d').drawImage(img, 0, 0, 512, 512); done(null, c); };
+    // différé : Leaflet doit d'abord enregistrer la tuile avant qu'on la déclare prête
+    setTimeout(() => { if (!c._gone) RadarTiles.get(c._url, this.options.time, c._cb); }, 0);
+    return c;
+  },
+});
+
 async function loadRadar() {
+  if (document.hidden || window.innerWidth < 768) return; // page pas visible : inutile de consommer
   try {
-    const j = await (await fetch('https://api.rainviewer.com/public/weather-maps.json?_=' + Date.now(), { cache: 'no-store' })).json();
-    const host = j.host;
-    const past = (j.radar && j.radar.past) || [];
-    const now = (j.radar && j.radar.nowcast) || [];
+    const r = await fetch('https://api.rainviewer.com/public/weather-maps.json?_=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json(), host = j.host;
+    const past = (j.radar && j.radar.past) || [], now = (j.radar && j.radar.nowcast) || [];
     const frames = past.map((f) => ({ ...f, future: false })).concat(now.map((f) => ({ ...f, future: true })))
-      .map((f) => ({ time: f.time, future: f.future, url: `${host}${f.path}/256/{z}/{x}/{y}/2/1_1.png` }));
+      .map((f) => ({ time: f.time, future: f.future, base: host + f.path }));
     if (!frames.length) return;
-    const key = frames.map((f) => f.time).join(',');
+    const key = frames.map((f) => f.base).join(',');
     if (key === lastRadarKey) { updateRadarLabel(); return; } // rien de neuf
     const wasAtEnd = !radarFrames.length || radarPos >= radarFrames.length - 1.01;
-    // nouvelles images : on repart de zéro proprement
-    radarLayers.forEach((l) => map.removeLayer(l)); radarLayers.clear();
+    const oldTime = radarFrames.length ? radarTimeAt(radarPos) / 1000 : 0;
     radarFrames = frames; lastRadarKey = key;
-    $('timeRange').max = String(radarFrames.length - 1);
-    if (wasAtEnd || radarPos > radarFrames.length - 1) radarPos = past.length - 1; // on se cale sur la dernière image réelle
+    // on garde les images encore valables, on ne retire que celles sorties de la fenêtre de 2 h
+    const bases = new Set(frames.map((f) => f.base));
+    radarLayers.forEach((l, k) => { if (!bases.has(l.options.base)) { map.removeLayer(l); radarLayers.delete(k); } });
+    $('timeRange').max = String(frames.length - 1);
+    if (wasAtEnd) radarPos = past.length - 1; // on se cale sur la dernière image réelle
+    else { // on reste à la même heure
+      const k = frames.findIndex((f) => f.time > oldTime);
+      radarPos = k <= 0 ? 0 : k - 1 + (oldTime - frames[k - 1].time) / (frames[k].time - frames[k - 1].time);
+    }
     buildTimelineLabels();
     if (activeLayer === 'radar') renderRadar();
   } catch (e) {
-    $('tlTime').textContent = 'Radar indispo.';
+    if (!radarFrames.length) $('tlTime').textContent = 'Radar indispo.';
   }
 }
+// Dernière image : pleine finesse. Images de l'animation : plus grandes tuiles, 4 fois moins de demandes.
 function radarLayer_(i) {
-  let l = radarLayers.get(i);
+  const fr = radarFrames[i], fine = i === radarFrames.length - 1, key = `${fr.time}:${fine ? 'f' : 'c'}`;
+  let l = radarLayers.get(key);
   if (!l) {
-    l = L.tileLayer(radarFrames[i].url, { opacity: 0, maxNativeZoom: 7, maxZoom: 11, tileSize: 256, pane: 'radarPane', zIndex: i + 1 });
-    radarLayers.set(i, l);
+    l = new RadarLayer({
+      base: fr.base, time: fr.time, opacity: 0, pane: 'radarPane', maxZoom: 11, keepBuffer: 1,
+      tileSize: fine ? 512 : 1024, zoomOffset: fine ? -1 : -2, maxNativeZoom: fine ? 8 : 9, // = zoom 7 côté RainViewer
+      updateWhenIdle: true, updateWhenZooming: false,
+    });
+    l.ready = false;
+    l.on('loading', () => { l.ready = false; });
+    l.on('load', () => { l.ready = true; if (!playing) updateRadarLabel(); });
+    l.on('tileunload', (e) => { e.tile._gone = true; RadarTiles.cancel(e.tile._url, e.tile._cb); });
+    radarLayers.set(key, l);
   }
   if (!map.hasLayer(l)) l.addTo(map);
+  l.setZIndex(i + 1);
   return l;
 }
 function renderRadar() {
@@ -148,16 +249,22 @@ function renderRadar() {
   const i = Math.floor(radarPos), f = radarPos - i;
   const t = f * f * (3 - 2 * f); // adoucissement (smoothstep)
   if (activeLayer === 'radar') {
-    // on garde sur la carte l'image courante, la suivante et celle d'après (préchargement)
-    const keep = new Set([i, i + 1, i + 2].filter((k) => k < n));
-    radarLayers.forEach((l, k) => { if (!keep.has(k) && map.hasLayer(l)) map.removeLayer(l); });
-    keep.forEach((k) => {
-      const l = radarLayer_(k);
-      l.setOpacity(k === i ? RADAR_OPACITY : (k === i + 1 ? RADAR_OPACITY * t : 0));
-    });
+    // en lecture : toutes les images sont préparées (invisibles) ; à l'arrêt : seulement celles affichées
+    const keep = new Set();
+    for (let k = 0; k < n; k++) {
+      if (!playing && k !== i && !(k === i + 1 && f > 0)) continue;
+      const l = radarLayer_(k), o = k === i ? RADAR_OPACITY : (k === i + 1 ? RADAR_OPACITY * t : 0);
+      if (l.options.opacity !== o) l.setOpacity(o);
+      keep.add(l);
+    }
+    radarLayers.forEach((l) => { if (!keep.has(l) && map.hasLayer(l)) map.removeLayer(l); });
   }
   $('timeRange').value = String(radarPos);
   updateRadarLabel();
+}
+function radarReady(pos) {
+  const i = Math.floor(pos);
+  return radarLayer_(i).ready && (i + 1 >= radarFrames.length || radarLayer_(i + 1).ready);
 }
 function radarTimeAt(pos) {
   const i = Math.floor(pos), f = pos - i, a = radarFrames[i], b = radarFrames[Math.min(i + 1, radarFrames.length - 1)];
@@ -167,9 +274,15 @@ function updateRadarLabel() {
   if (!radarFrames.length) return;
   const ms = radarTimeAt(radarPos);
   const diff = Math.round((ms - Date.now()) / 60000);
-  const rel = Math.abs(diff) <= 2 ? "à l'instant" : diff < 0 ? `il y a ${-diff} min` : `dans ${diff} min`;
-  $('tlTime').innerHTML = `${hhmm(ms)}<span class="tl-rel">${rel}</span>`;
-  $('tlTime').classList.toggle('future', radarFrames[Math.round(radarPos)].future);
+  let rel = Math.abs(diff) <= 2 ? "à l'instant" : diff < 0 ? `il y a ${-diff} min` : `dans ${diff} min`;
+  const cur = activeLayer === 'radar' ? radarLayer_(Math.floor(radarPos)) : null;
+  if (cur && (playing ? radarStalled : !cur.ready)) {
+    const s = Math.ceil(RadarTiles.waitMs() / 1000);
+    rel = s > 1 ? `chargement… ${s} s` : 'chargement…';
+  }
+  const html = `${hhmm(ms)}<span class="tl-rel">${rel}</span>`, el = $('tlTime');
+  if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  el.classList.toggle('future', radarFrames[Math.round(radarPos)].future);
 }
 function buildTimelineLabels() {
   if (!radarFrames.length) return;
@@ -178,13 +291,16 @@ function buildTimelineLabels() {
 }
 function stepPlay(ts) {
   if (!playing) return;
-  const dt = lastTs ? ts - lastTs : 16; lastTs = ts;
-  if (endPause > 0) {
-    endPause -= dt;
-    if (endPause <= 0) radarPos = 0;
-  } else {
-    radarPos += dt / RADAR_STEP_MS;
-    if (radarPos >= radarFrames.length - 1) { radarPos = radarFrames.length - 1; endPause = RADAR_END_PAUSE_MS; }
+  const dt = lastTs ? Math.min(100, ts - lastTs) : 16; lastTs = ts;
+  radarStalled = !radarReady(radarPos);
+  if (!radarStalled) { // sinon on attend l'image au lieu de montrer un trou
+    if (endPause > 0) {
+      endPause -= dt;
+      if (endPause <= 0) radarPos = 0;
+    } else {
+      radarPos += dt / RADAR_STEP_MS;
+      if (radarPos >= radarFrames.length - 1) { radarPos = radarFrames.length - 1; endPause = RADAR_END_PAUSE_MS; }
+    }
   }
   renderRadar();
   playRaf = requestAnimationFrame(stepPlay);
@@ -197,11 +313,13 @@ function play() {
   if (playing) {
     if (radarPos >= radarFrames.length - 1) radarPos = 0;
     lastTs = 0; endPause = 0; playRaf = requestAnimationFrame(stepPlay);
-  } else if (playRaf) { cancelAnimationFrame(playRaf); playRaf = null; }
+  } else {
+    radarStalled = false;
+    if (playRaf) { cancelAnimationFrame(playRaf); playRaf = null; }
+    renderRadar(); // retire les images préparées pour la lecture
+  }
 }
 function hideRadar() { radarLayers.forEach((l) => { if (map.hasLayer(l)) map.removeLayer(l); }); }
-// compat : ancien nom utilisé ailleurs
-function showFrame(i) { radarPos = i; renderRadar(); }
 
 /* ============================ Villes : densité selon le zoom et la vue ============================ */
 /* ============================ Accès Open-Meteo économe ============================
@@ -845,7 +963,7 @@ function start() {
 
   // Radar : vérifie les nouvelles images toutes les 2 min (RainViewer publie toutes les 10 min)
   radarTimer = setInterval(loadRadar, 2 * 60 * 1000);
-  setInterval(() => { if (!playing) updateRadarLabel(); }, 30 * 1000); // « il y a X min » toujours juste
+  setInterval(() => { if (!playing) updateRadarLabel(); }, 1000); // « il y a X min » toujours juste
   document.addEventListener('visibilitychange', () => { if (!document.hidden) loadRadar(); });
   setInterval(loadCities, 15 * 60 * 1000);
   window.addEventListener('om-ready', () => {
