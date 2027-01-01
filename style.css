@@ -47,6 +47,8 @@ button { font: inherit; color: inherit; cursor: pointer; border: 0; background: 
   transform: translate(-50%, -50%); cursor: pointer; transition: transform .12s;
 }
 .city-dot:hover { transform: translate(-50%, -50%) scale(1.08); border-color: rgba(120,200,255,.6); }
+.near .city-dot { transform: translate(-50%, calc(-100% - 8px)); }
+.near .city-dot:hover { transform: translate(-50%, calc(-100% - 8px)) scale(1.08); }
 .city-dot b { font-weight: 700; }
 .city-dot .cd-ic { width: 16px; height: 16px; }
 .city-dot.wind-tag { background: rgba(10,14,22,.5); font-size: 12px; padding: 2px 7px; }

@@ -8,10 +8,6 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':
 
 /* Villes : base dense (cities.js). Seuil de population selon le zoom → plus on zoome, plus il y en a. */
 const CITY_DB = (window.CITY_DB || []).map((c) => ({ name: c[0], lat: c[1], lon: c[2], pop: c[3] }));
-function popThreshold(z) {
-  if (z <= 4) return 1500; if (z === 5) return 600; if (z === 6) return 280;
-  if (z === 7) return 130; if (z === 8) return 60; if (z === 9) return 25; return 0;
-}
 
 const MODELS = [
   { id: 'meteofrance_seamless', name: 'Météo-France', w: 1.5 },
@@ -96,8 +92,10 @@ function initMap() {
   map.createPane('radarPane');
   map.getPane('radarPane').style.zIndex = 400;
   map.on('click', (e) => openPoint(e.latlng.lat, e.latlng.lng));
+  const near = () => map.getContainer().classList.toggle('near', map.getZoom() >= 8); // l'étiquette passe au-dessus du nom
+  map.on('zoomend', near); near();
   map.on('moveend zoomend', () => loadCities()); // densité des repères selon la vue
-  map.attributionControl.addAttribution('Radar <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a>');
+  map.attributionControl.addAttribution('Radar <a href="https://www.rainviewer.com/" target="_blank">RainViewer</a> · Données <a href="https://open-meteo.com/" target="_blank">Open-Meteo</a> · Villes <a href="https://www.geonames.org/" target="_blank">GeoNames</a>');
 }
 
 /* ============================ Radar (RainViewer) : fluide, rafraîchi, économe ============================ */
@@ -363,10 +361,31 @@ const OM = (() => {
   }
   const blocked = () => Date.now() < cooldownUntil;
   setTimeout(notice, 0); // pause encore active après rechargement : on l'affiche
+  // Budget : on compte les lieux demandés (jour UTC + dernière minute), partagé entre les onglets
+  const USE = 'meteopro-om-use';
+  function use() {
+    const day = new Date().toISOString().slice(0, 10);
+    let u = null;
+    try { u = JSON.parse(localStorage.getItem(USE) || 'null'); } catch (e) { /* stockage bloqué */ }
+    if (!u || u.day !== day) u = { day, n: 0, last: [] };
+    u.last = u.last.filter((x) => Date.now() - x[0] < 60000);
+    return u;
+  }
+  function count(n) {
+    const u = use(); u.n += n; u.last.push([Date.now(), n]);
+    try { localStorage.setItem(USE, JSON.stringify(u)); } catch (e) { /* stockage bloqué */ }
+  }
+  // Combien de communes on peut encore interroger précisément pour cette vue
+  function room() {
+    const u = use(), minute = u.last.reduce((s, x) => s + x[1], 0);
+    const perView = u.n < 3500 ? 110 : u.n < 6000 ? 40 : u.n < 7500 ? 15 : 0;
+    return Math.max(0, Math.min(perView, 380 - minute));
+  }
   // Toutes les requêtes passent ici, l'une après l'autre
   function json(url) {
     const run = async () => {
       if (blocked()) throw new Error('pause');
+      count((new URL(url).searchParams.get('latitude') || '').split(',').length);
       const r = await fetch(url);
       if (r.status === 429) {
         // Open-Meteo dit quelle limite est dépassée : minute, heure ou jour
@@ -395,16 +414,26 @@ const OM = (() => {
     queue = p.catch(() => {});
     return p;
   }
-  return { json, get, put, blocked };
+  return { json, get, put, blocked, room, count };
 })();
 
-let cityReqId = 0, cityDebounce = null;
+let cityRetry = null, cityReqId = 0, cityDebounce = null;
+// Remplit l'écran régulièrement : les plus grandes villes d'abord, puis les communes plus petites
+// dans les espaces encore libres. Aucune étiquette ne se chevauche, et chaque zoom en révèle de nouvelles.
 function visibleCities() {
   if (!map) return [];
-  const b = map.getBounds().pad(0.1), z = map.getZoom(), min = popThreshold(z);
-  const list = CITY_DB.filter((c) => c.pop >= min && b.contains([c.lat, c.lon]))
-    .sort((a, b2) => b2.pop - a.pop);
-  return list.slice(0, 45); // plafond : une seule requête groupée, lisible
+  const b = map.getBounds(), size = map.getSize(), radar = activeLayer === 'radar';
+  const sx = radar ? 140 : 100, sy = radar ? 90 : 64, max = radar ? 45 : 110; // écarts en pixels
+  const out = [], pts = [];
+  for (const c of CITY_DB) { // déjà triées par population
+    if (c.lat > b.getNorth() || c.lat < b.getSouth() || c.lon > b.getEast() || c.lon < b.getWest()) continue;
+    const p = map.latLngToContainerPoint([c.lat, c.lon]);
+    if (p.x < 22 || p.y < 22 || p.x > size.x - 22 || p.y > size.y - 10) continue;
+    if (pts.some((q) => Math.abs(q.x - p.x) < sx && Math.abs(q.y - p.y) < sy)) continue;
+    pts.push(p); out.push(c);
+    if (out.length >= max) break;
+  }
+  return out;
 }
 function loadCities() {
   clearTimeout(cityDebounce);
@@ -412,21 +441,29 @@ function loadCities() {
 }
 async function doLoadCities() {
   if (!map || activeLayer === 'alerts') { clearCityMarkers(); return; }
-  const pick = visibleCities();
+  const pick = visibleCities(), id = ++cityReqId, TTL = 30 * 60 * 1000, bounds = map.getBounds();
   if (!pick.length) { clearCityMarkers(); return; }
-  const id = ++cityReqId, TTL = 20 * 60 * 1000;
   const keyOf = (c) => `c:${c.lat.toFixed(2)},${c.lon.toFixed(2)}`;
+  let grid = null;
   const build = () => {
+    if (id !== cityReqId) return; // une vue plus récente a été demandée
     cityData = pick.map((c) => {
-      const cur = OM.get(keyOf(c), TTL) || {};
-      return { name: c.name, lat: c.lat, lon: c.lon, temp: cur.temperature_2m, cat: catOf(cur.weather_code),
+      const cur = OM.get(keyOf(c), TTL);
+      if (cur) return { name: c.name, lat: c.lat, lon: c.lon, temp: cur.temperature_2m, cat: catOf(cur.weather_code),
         day: cur.is_day !== 0, wind: cur.wind_speed_10m, gust: cur.wind_gusts_10m, dir: cur.wind_direction_10m };
+      // pas encore de relevé propre à cette commune : estimation tirée de la grille déjà chargée (aucune demande)
+      if (!grid || !(GridData.sample(grid, grid.known, c.lat, c.lon) > 0.99)) return { name: c.name, temp: null };
+      return { name: c.name, lat: c.lat, lon: c.lon, est: true, temp: GridData.sample(grid, grid.temp, c.lat, c.lon),
+        gust: GridData.sample(grid, grid.gust, c.lat, c.lon) };
     });
     renderCities();
   };
-  const missing = pick.filter((c) => !OM.get(keyOf(c), TTL));
-  if (!missing.length || OM.blocked()) { build(); return; }
   build(); // affiche tout de suite ce qui est déjà en cache
+  if (activeLayer === 'temp' || activeLayer === 'wind') GridData.get(bounds).then((g) => { grid = g; build(); });
+  // Relevés propres à chaque commune, dans la limite du budget Open-Meteo ; le reste garde l'estimation
+  const missing = pick.filter((c) => !OM.get(keyOf(c), TTL)).slice(0, OM.room());
+  clearTimeout(cityRetry);
+  if (!missing.length || OM.blocked()) return;
   try {
     const lats = missing.map((c) => c.lat.toFixed(3)).join(',');
     const lons = missing.map((c) => c.lon.toFixed(3)).join(',');
@@ -434,7 +471,10 @@ async function doLoadCities() {
     const res = await OM.json(url);
     const arr = Array.isArray(res) ? res : [res];
     missing.forEach((c, i) => { const cur = (arr[i] || {}).current; if (cur) OM.put(keyOf(c), cur); });
-    if (id === cityReqId) build();
+    build();
+    // limite par minute atteinte : on complète les estimations un peu plus tard
+    clearTimeout(cityRetry);
+    if (id === cityReqId && cityData.some((c) => c.est) && !document.hidden) cityRetry = setTimeout(loadCities, 45000);
   } catch (e) { /* pause ou réseau : on garde ce qu'on a */ }
 }
 function clearCityMarkers() { cityMarkers.forEach((m) => map.removeLayer(m)); cityMarkers = []; }
@@ -453,7 +493,7 @@ function renderCities() {
     } else {
       html = `<div class="city-dot"><span class="cd-ic">${icon(c.cat, c.day)}</span><b>${Math.round(c.temp)}°</b></div>`;
     }
-    const m = L.marker([c.lat, c.lon], { icon: L.divIcon({ className: '', html, iconSize: [0, 0] }), interactive: true }).addTo(map);
+    const m = L.marker([c.lat, c.lon], { icon: L.divIcon({ className: '', html, iconSize: [0, 0] }), interactive: true, title: c.est ? `${c.name} (estimation)` : c.name }).addTo(map);
     m.on('click', (e) => { L.DomEvent.stopPropagation(e); openPoint(c.lat, c.lon, c.name); });
     cityMarkers.push(m);
   });
@@ -487,20 +527,20 @@ const GridData = (() => {
     const ny = Math.min(13, Math.round((lat0 - lat1) / sp) + 1), nx = Math.min(18, Math.round((lon1 - lon0) / sp) + 1);
     return { sp, lat0, lon0, nx, ny };
   }
-  const keyOf = (lat, lon) => `g:${clampLat(lat).toFixed(3)},${wrapLon(lon).toFixed(3)}`;
+  const keyOf = (lat, lon) => `g2:${clampLat(lat).toFixed(3)},${wrapLon(lon).toFixed(3)}`;
   async function fetchMissing(pts) {
     for (let i = 0; i < pts.length; i += 60) {
       const ch = pts.slice(i, i + 60);
       const lats = ch.map((p) => clampLat(p.lat).toFixed(3)).join(',');
       const lons = ch.map((p) => wrapLon(p.lon).toFixed(3)).join(',');
-      const job = OM.json(`https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,wind_speed_10m,wind_direction_10m&wind_speed_unit=ms`)
+      const job = OM.json(`https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=ms`)
         .then((res) => {
           const arr = Array.isArray(res) ? res : [res];
           ch.forEach((p, k) => {
             const c = (arr[k] || {}).current || {};
             if (c.temperature_2m == null && c.wind_speed_10m == null) return;
             const sp = c.wind_speed_10m || 0, dir = (c.wind_direction_10m || 0) * Math.PI / 180;
-            OM.put(p.key, { temp: c.temperature_2m, u: +(-sp * Math.sin(dir)).toFixed(2), v: +(-sp * Math.cos(dir)).toFixed(2), spd: sp });
+            OM.put(p.key, { temp: c.temperature_2m, u: +(-sp * Math.sin(dir)).toFixed(2), v: +(-sp * Math.cos(dir)).toFixed(2), spd: sp, gust: Math.round((c.wind_gusts_10m || sp) * 3.6) });
           });
         })
         .catch(() => {})
@@ -520,13 +560,14 @@ const GridData = (() => {
     }
     if (missing.length) waits.add(fetchMissing(missing));
     if (waits.size) await Promise.all(waits);
-    const temp = [], u = [], v = [], spd = [];
+    const temp = [], u = [], v = [], spd = [], gust = [], known = [];
     for (let j = 0; j < L_.ny; j++) for (let i = 0; i < L_.nx; i++) {
       const c = OM.get(keyOf(L_.lat0 - j * L_.sp, L_.lon0 + i * L_.sp), TTL);
       temp.push(c ? c.temp : null); u.push(c ? c.u : 0); v.push(c ? c.v : 0); spd.push(c ? c.spd : 0);
+      gust.push(c ? c.gust : 0); known.push(c && c.temp != null ? 1 : 0);
     }
     fillGaps(temp, L_.nx, L_.ny);
-    return { ...L_, temp, u, v, spd };
+    return { ...L_, temp, u, v, spd, gust, known };
   }
   function fillGaps(a, nx, ny) {
     for (let pass = 0; pass < 6; pass++) {
@@ -704,6 +745,7 @@ async function fetchPoint(lat, lon) {
   const ids = MODELS.map((m) => m.id).join(',');
   // Conditions actuelles : un appel sans « models » (bloc current propre et fiable).
   // Consensus horaire/quotidien : un appel avec les 5 modèles. Les deux en parallèle.
+  OM.count(6); // ce panneau pèse plusieurs demandes (5 modèles)
   const [curJson, conJson] = await Promise.all([
     fetch(`${base}&current=${curVars}`).then((r) => r.json()),
     fetch(`${base}&hourly=${hourly}&daily=${daily}&models=${ids}`).then((r) => r.json()),
